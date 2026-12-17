@@ -246,7 +246,7 @@
     if (flow) return;
     const own = state.teams[team].roster.length > 0, opp = state.teams[1 - team].roster.length > 0, base = { team, at: 0, data: {}, buf: "" };
     let all;
-    if (key === "goal" || key === "chance") { all = [...(own ? ["shooter"] : []), "quality", ...(own ? ["creator"] : []), ...(own && key === "goal" ? ["assist"] : [])]; base.goal = key === "goal"; }
+    if (key === "goal" || key === "chance") { all = [...(own ? ["shooter"] : []), ...(own ? ["creator"] : []), ...(own && key === "goal" ? ["assist"] : [])]; base.goal = key === "goal"; }
     else if (key === "win" || key === "dcwin") { all = [...(own ? ["player"] : []), "zone", ...(opp ? ["lostBy"] : [])]; base.stat = key; }
     else if (own) { all = ["player"]; base.stat = key; }
     else return commit({ team, stat: key });
@@ -319,14 +319,11 @@
   const csv = rows => "﻿" + rows.map(r => r.map(cell).join(",")).join("\r\n");
   const game = () => teamName(0) + " v " + teamName(1);
   const fileBase = () => (game().replace(/[^\p{L}\p{N} _-]+/gu, " ").trim() || "hockey");
-  const HEAD = ["Team", "#", "Player", "Position", "Goals", "Assists", "Chances", "Chances Created", "Ball Wins", "Defensive Circle Ball Wins", "Back 50 Turnovers", "Front 50 Turnovers", "Eye Test /10",
-    "Avg Chance Quality", ...QUALITY.map(n => "Chances rated " + n), "Avg Created Quality", ...QUALITY.map(n => "Created rated " + n)];
+  const HEAD = ["Team", "#", "Player", "Position", "Goals", "Assists", "Chances", "Chances Created", "Ball Wins", "Defensive Circle Ball Wins", "Back 50 Turnovers", "Front 50 Turnovers", "Eye Test /10"];
   const blank = v => v === 0 ? "" : v;
   function statCells(team, who) {
-    const mine = qualities(team, who, "shooter"), made = qualities(team, who, "creator");
     return [blank(count(team, "goal", who)), blank(count(team, "assist", who)), blank(count(team, "chance", who)), blank(count(team, "created", who)),
-      blank(count(team, "win", who)), blank(count(team, "dcwin", who)), blank(count(team, "to50", who)), blank(count(team, "tof50", who)), "",
-      avg(mine), ...QUALITY.map(n => blank(mine.filter(x => x === n).length)), avg(made), ...QUALITY.map(n => blank(made.filter(x => x === n).length))];
+      blank(count(team, "win", who)), blank(count(team, "dcwin", who)), blank(count(team, "to50", who)), blank(count(team, "tof50", who)), ""];
   }
   function sheetRows() {
     const rows = [HEAD];
@@ -350,8 +347,8 @@
   const exportSheet = () => download(csv(sheetRows()), fileBase() + " - sheet.csv");
   const describe = e => e.stat === "shot" ? (e.goal ? "Goal" : "Chance") : STAT_NAME[e.stat];
   const exportEvents = () => download(csv([
-    ["Game", "Team", "Player", "Stat", "Quarter", "Chance quality", "Creator", "Assist", "Turnover zone", "Lost by", "Video time", "Video seconds", "Clock time"],
-    ...state.events.map(e => [game(), teamName(e.team), e.player, describe(e), e.q, e.quality || "", e.creator || "", e.assist || "", e.zone ? (e.zone === "front" ? "Front 50" : "Back 50") : "", e.lostBy || "", e.t === null ? "" : mmss(e.t), e.t === null ? "" : e.t.toFixed(3), new Date(e.wall).toLocaleTimeString("en-NZ")]),
+    ["Game", "Team", "Player", "Stat", "Quarter", "Creator", "Assist", "Turnover zone", "Lost by", "Video time", "Video seconds", "Clock time"],
+    ...state.events.map(e => [game(), teamName(e.team), e.player, describe(e), e.q, e.creator || "", e.assist || "", e.zone ? (e.zone === "front" ? "Front 50" : "Back 50") : "", e.lostBy || "", e.t === null ? "" : mmss(e.t), e.t === null ? "" : e.t.toFixed(3), new Date(e.wall).toLocaleTimeString("en-NZ")]),
   ]), fileBase() + " - events.csv");
   async function copySheet() {
     const text = sheetRows().map(r => r.join("\t")).join("\n");
@@ -402,7 +399,7 @@
   function logText(e) {
     const when = e.t === null ? new Date(e.wall).toLocaleTimeString("en-NZ") : mmss(e.t);
     let text = "Q" + e.q + " " + when + " · " + teamName(e.team) + (e.player ? " " + e.player : "") + " · " + describe(e);
-    if (e.stat === "shot") text += (e.quality ? " (" + e.quality + ")" : "") + (e.creator ? " ← " + e.creator : "") + (e.goal && e.assist ? " · assist " + e.assist : "");
+    if (e.stat === "shot") text += (e.creator ? " ← " + e.creator : "") + (e.goal && e.assist ? " · assist " + e.assist : "");
     else if (e.zone) text += " · turnover " + (e.zone === "front" ? "front" : "back") + " 50" + (e.lostBy ? " by " + e.lostBy : "");
     return text;
   }
@@ -449,7 +446,7 @@
     const help = el("details");
     help.append(el("summary", "Hotkeys"));
     for (const t of [0, 1]) help.append(el("p", teamName(t) + ": " + Object.keys(HOT[t]).map(k => HOT[t][k].toUpperCase() + " " + KEYNAME[k]).join(" · "), { className: "note" }));
-    help.append(el("p", "Then type a shirt number (it picks when unique, or press Enter), 1 to 5 for quality, F or B for the turnover zone, N for none, Backspace to go back, Esc to cancel. Z undoes the last stat. Space starts and stops the match clock, left and right arrows move it 5 seconds.", { className: "note" }));
+    help.append(el("p", "Then type a shirt number (it picks when unique, or press Enter), F or B for the turnover zone, N for none, Backspace to go back, Esc to cancel. Z undoes the last stat. Space starts and stops the match clock, left and right arrows move it 5 seconds.", { className: "note" }));
     body.append(help);
 
     if (message) body.append(el("p", message, { className: "note" }));
