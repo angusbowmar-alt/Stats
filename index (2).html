@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hockey Match Stats</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;background:#0e1318;color:#eef2f6;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:max(8px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 24px max(10px,env(safe-area-inset-left))}
+  #clockbar{max-width:600px;margin:0 auto 8px;background:#141a21;border:1px solid #39424d;border-radius:10px;padding:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  #clockdisp{font:700 26px/1 ui-monospace,Menlo,Consolas,monospace;min-width:86px}
+  #clockbar button,#clockbar input{font:inherit;background:#232d38;color:inherit;border:1px solid #46515e;border-radius:6px;padding:6px 9px;min-height:34px}
+  #clockbar button.go{background:#2a7d46;border-color:#2a7d46}
+  #clockbar input{width:84px;background:#0e1318}
+  #clockbar .sp{flex:1}
+  .hint{max-width:600px;margin:0 auto 10px;color:#9aa7b4;font-size:12px}
+  #app{max-width:600px;margin:0 auto}
+</style></head><body>
+<div id="clockbar" role="group" aria-label="Match clock">
+  <span id="clockdisp" aria-live="off">0:00</span>
+  <button id="clocktoggle" type="button">Start clock</button>
+  <button type="button" data-nudge="-10">-10s</button><button type="button" data-nudge="-5">-5s</button><button type="button" data-nudge="5">+5s</button><button type="button" data-nudge="10">+10s</button>
+  <span class="sp"></span>
+  <input id="clockset" placeholder="12:30" aria-label="Set clock to" inputmode="numeric"><button id="clockgo" type="button">Set</button>
+</div>
+<p class="hint">Play the match on watch.hockey in another window (side by side) and start this clock when the video starts. Stats are timestamped with the clock; if it drifts, nudge it or type the video's time. Space starts and stops the clock.</p>
+<div id="app"></div>
+<script>
+/* Watch.hockey Stats Overlay: a panel over the page. Nothing is sent anywhere; stats stay in this browser. */
+(() => {
+  if (document.getElementById("hockey-stats-overlay")) return;
+
+  const KEY = "hockey-stats-app-v1", OLD_KEY = "hockey-stats-app-none";
+  /* [key, label, how it is recorded] */
+  const ROWS = [
+    ["goal", "Goals", "shot"],
+    ["assist", "Assists", "derived"],
+    ["chance", "Chances (goals included)", "shot"],
+    ["created", "Chances created", "derived"],
+    ["win", "Ball wins", "simple"],
+    ["dcwin", "Defensive circle ball wins", "simple"],
+    ["to50", "Back 50 turnovers", "simple"],
+    ["tof50", "Front 50 turnovers", "simple"],
+  ];
+  const STAT_NAME = { win: "Ball win", dcwin: "Defensive circle ball win", to50: "Back 50 turnover", tof50: "Front 50 turnover", assist: "Assist", created: "Chance created" };
+  const QUALITY = [1, 2, 3, 4, 5];
+  /* hotkeys for the first step: left hand for team A, right hand for team B */
+  const HOT = [{ goal: "q", chance: "w", win: "e", dcwin: "a", to50: "s", tof50: "d" }, { goal: "i", chance: "o", win: "p", dcwin: "j", to50: "k", tof50: "l" }];
+  const KEYNAME = { goal: "Goal", chance: "Chance", win: "Ball win", dcwin: "Circle win", to50: "Back 50 TO", tof50: "Front 50 TO" };
+  let state = { teams: [{ name: "", roster: [] }, { name: "", roster: [] }], events: [], q: 1, setup: true, hidden: false, pos: null, keys: true, pauseVideo: false, dock: false, compact: false };
+  let flow = null, armed = null, message = "", fallbackText = "";
+
+  /* ---- storage: extension storage when present, else the page's own ---- */
+  const store = (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) || null;
+  const readRaw = (key, cb) => {
+    if (store) store.get(key, r => cb(r && r[key])); else { let raw = null; try { raw = localStorage.getItem(key); } catch (e) {} cb(raw); }
+  };
+  const save = () => {
+    const raw = JSON.stringify(state);
+    try { if (store) store.set({ [KEY]: raw }); else localStorage.setItem(KEY, raw); } catch (e) {}
+  };
+
+  /* ---- squads: lines like "7 Sam" or rows pasted from the sheet (Team, #, Player, Position) ---- */
+  const parseRoster = text => {
+    const out = [], seen = new Set();
+    for (let line of String(text).split("\n")) {
+      line = line.trim(); if (!line) continue;
+      let n = "", name = "", pos = "";
+      if (line.includes("\t")) {
+        let c = line.split("\t").map(x => x.trim());
+        if (c.length >= 3 && !/^\d{1,3}$/.test(c[0])) c = c.slice(1);
+        if (c[0] === "#" || /^player$/i.test(c[1] || "")) continue;
+        if (/^\d{1,3}$/.test(c[0])) { n = c[0]; name = c[1] || ""; pos = c[2] || ""; } else { name = c[0]; pos = c[1] || ""; }
+      } else {
+        const m = line.match(/^(\d{1,3})[\s.:\-]+(.+)$/);
+        if (m) { n = m[1]; name = m[2]; } else name = line;
+      }
+      name = name.slice(0, 30); pos = pos.slice(0, 12);
+      const label = (n ? n + " " : "") + name;
+      if (!name || seen.has(label)) continue;
+      seen.add(label); out.push({ n, name, pos, label });
+      if (out.length >= 40) break;
+    }
+    return out;
+  };
+  const rosterText = list => list.map(p => p.pos ? [p.n, p.name, p.pos].join("\t") : (p.n ? p.n + " " : "") + p.name).join("\n");
+
+  /* ---- load, including games kept by the first version of this extension ---- */
+  const load = cb => {
+    const adopt = raw => { try { const s = JSON.parse(raw); return s && Array.isArray(s.teams) && s.teams.length === 2 && Array.isArray(s.events) ? s : null; } catch (e) { return null; } };
+    readRaw(KEY, raw => {
+      let s = adopt(raw);
+      if (s) { state = { ...state, ...s }; return cb(); }
+      readRaw(OLD_KEY, old => {
+        const o = adopt(old);
+        if (o) {
+          state = { ...state, q: o.q || 1, setup: !!o.setup, hidden: !!o.hidden, pos: o.pos || null,
+            teams: o.teams.map(t => ({ name: String(t.name || ""), roster: parseRoster((t.roster || []).join("\n")) })),
+            events: o.events.map(e => {
+              const base = { id: e.id, team: e.team, player: e.player || "", q: e.q, t: e.t, wall: e.wall };
+              if (e.stat === "goal" || e.stat === "gsc") return { ...base, stat: "shot", goal: e.stat === "goal" };
+              if (e.stat === "gscCreated") return { ...base, stat: "created" };
+              return { ...base, stat: e.stat };
+            }) };
+        }
+        cb();
+      });
+    });
+  };
+
+  /* ---- video time, if the page has a video we can read ---- */
+  /* a stopwatch stands in for the video: start it when the match video starts, nudge it if it drifts */
+  const CLOCK_KEY = "hockey-stats-app-clock";
+  const clock = { base: 0, since: null,
+    get paused() { return this.since === null; },
+    get currentTime() { return this.base + (this.since === null ? 0 : (Date.now() - this.since) / 1000); },
+    pause() { this.base = this.currentTime; this.since = null; this.keep(); },
+    play() { if (this.since === null) this.since = Date.now(); this.keep(); return Promise.resolve(); },
+    set(sec) { const run = this.since !== null; this.base = Math.max(0, sec); this.since = run ? Date.now() : null; this.keep(); },
+    nudge(d) { this.set(this.currentTime + d); },
+    keep() { try { localStorage.setItem(CLOCK_KEY, JSON.stringify({ base: this.base, since: this.since })); } catch (e) {} } };
+  try { const c = JSON.parse(localStorage.getItem(CLOCK_KEY) || "null"); if (c && isFinite(c.base)) { clock.base = c.base; clock.since = c.since && isFinite(c.since) ? c.since : null; } } catch (e) {}
+  const video = () => clock;
+  const mmss = s => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); };
+
+  /* ---- counting ---- */
+  const teamName = i => state.teams[i].name.trim() || (i ? "Team B" : "Team A");
+  const shots = (team, who) => state.events.filter(e => e.stat === "shot" && e.team === team && (who === undefined || e.player === who));
+  const count = (team, key, who) => {
+    const ev = state.events.filter(e => e.team === team);
+    switch (key) {
+      case "goal": return shots(team, who).filter(e => e.goal).length;
+      case "chance": return shots(team, who).length;
+      case "created": return ev.filter(e => e.stat === "shot" && e.creator && (who === undefined || e.creator === who)).length + ev.filter(e => e.stat === "created" && (who === undefined || e.player === who)).length;
+      case "assist": return ev.filter(e => e.stat === "shot" && e.goal && e.assist && (who === undefined || e.assist === who)).length + ev.filter(e => e.stat === "assist" && (who === undefined || e.player === who)).length;
+      default: {
+        const own = ev.filter(e => e.stat === key && (who === undefined || e.player === who)).length;
+        const zone = key === "to50" ? "back" : key === "tof50" ? "front" : "";
+        if (!zone) return own;
+        /* a ball win by the other team is a turnover for this team, in the zone chosen */
+        return own + state.events.filter(e => e.team !== team && (e.stat === "win" || e.stat === "dcwin") && e.zone === zone && (who === undefined || e.lostBy === who)).length;
+      }
+    }
+  };
+  /* quality of the chances a player took, or of the chances a player created */
+  const qualities = (team, who, as) => state.events.filter(e => e.stat === "shot" && e.team === team && e.quality && (who === undefined || (as === "creator" ? e.creator === who : e.player === who))
+    && (as !== "creator" || e.creator)).map(e => e.quality);
+  const avg = list => list.length ? Math.round(list.reduce((a, b) => a + b, 0) / list.length * 100) / 100 : "";
+
+  /* ---- panel, inside a shadow root so the site's styles and shortcuts stay out ---- */
+  const host = document.createElement("div");
+  host.id = "hockey-stats-overlay";
+  host.style.cssText = "display:block";
+  const root = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = `
+    *{box-sizing:border-box;font:13px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+    .panel.compact{zoom:.85}.panel.compact.docked{height:calc(100vh / .85);max-height:calc(100vh / .85)}.panel.docked{border-radius:0;border-width:0 0 0 1px;max-height:100vh;height:100vh}.panel.docked .bar{border-radius:0;cursor:default}
+    .panel{position:fixed;width:360px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;background:#141a21;color:#eef2f6;border:1px solid #39424d;border-radius:10px;box-shadow:0 6px 24px #0008}
+    .bar{display:flex;align-items:center;gap:6px;padding:7px 8px;background:#1d252e;border-radius:10px 10px 0 0;cursor:move;user-select:none;touch-action:none;position:sticky;top:0}
+    .bar b{flex:1;font-size:13px}
+    .body{padding:8px}
+    button{background:#232d38;color:inherit;border:1px solid #46515e;border-radius:6px;padding:6px 8px;cursor:pointer}
+    button:hover{background:#2c3946}button:focus-visible{outline:2px solid #8cc4ff}
+    button:disabled{opacity:.45;cursor:default}
+    button.small{padding:3px 7px}
+    button.go{background:#2a7d46;border-color:#2a7d46}
+    button.warn{background:#7a2a2a;border-color:#a04040}
+    .score{display:grid;grid-template-columns:1fr auto 1fr;gap:6px;align-items:center;text-align:center;margin-bottom:8px;font-weight:600}
+    .score span:first-child{color:#7fb8ec}.score span:last-child{color:#f0a070}
+    .score big{font-size:22px}
+    .rows{display:grid;grid-template-columns:58px 1fr 58px;gap:4px;align-items:stretch}
+    .rows .lab{display:flex;align-items:center;justify-content:center;text-align:center;font-size:12px;color:#c8d1db}
+    .rows button,.rows .val{font-size:16px;font-weight:700;padding:6px 4px;text-align:center;border-radius:6px;border:1px solid}
+    .rows .val{display:flex;align-items:center;justify-content:center;opacity:.75;font-weight:600}
+    .rows button{position:relative}.key{position:absolute;top:1px;left:4px;font-size:9px;font-weight:600;opacity:.75}
+    .hint{color:#9aa7b4;font-size:11px;margin:6px 0 0}.typed{font-weight:700;color:#8cc4ff}
+    details{margin-top:6px;color:#c8d1db;font-size:12px}summary{cursor:pointer}
+    .a{border-color:#1f6fb2;background:#173a57}.b{border-color:#c2561a;background:#4f2a12}
+    .rows .val.a,.rows .val.b{background:transparent}
+    .tools{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
+    .q{display:flex;gap:4px;align-items:center;margin-bottom:8px}.q button[aria-pressed=true]{background:#3b6fa8;border-color:#8cc4ff}
+    .log{margin:8px 0 0;padding:0;list-style:none;font-size:12px;color:#c8d1db}
+    .log li{display:flex;gap:6px;align-items:center;padding:2px 0;border-top:1px solid #26303a}.log span{flex:1}
+    .pick{background:#1d252e;border:1px solid #3b6fa8;border-radius:8px;padding:8px;margin-bottom:8px}
+    .pick div{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+    .pick .quality button{flex:1;min-width:44px;font-size:16px;font-weight:700;padding:10px 0}
+    label{display:block;margin:6px 0 2px;color:#c8d1db}
+    input,textarea{width:100%;background:#0e1318;color:inherit;border:1px solid #46515e;border-radius:6px;padding:6px}
+    textarea{min-height:80px;resize:vertical;white-space:pre}
+    .note{color:#9aa7b4;font-size:12px;margin:6px 0 0}
+    .panel,.panel.compact,.panel.docked{position:static !important;width:100% !important;max-width:600px;margin:0 auto;max-height:none !important;height:auto !important;zoom:1 !important;border-radius:10px;border-width:1px}
+    .panel .bar{cursor:default;position:static;border-radius:10px 10px 0 0}
+    button{min-height:34px}button.small{min-height:30px}
+    .tab{position:fixed;background:#1d252e;color:#eef2f6;border:1px solid #46515e;border-radius:8px;padding:6px 10px}
+  `;
+  root.append(style);
+  const wrap = document.createElement("div");
+  root.append(wrap);
+  document.getElementById("app").append(host);
+
+  const el = (tag, text, props) => { const e = document.createElement(tag); if (text !== undefined && text !== "") e.textContent = text; if (props) Object.assign(e, props); return e; };
+  const btn = (text, fn, cls) => el("button", text, { onclick: fn, className: cls || "", type: "button" });
+
+  /* keep the site's keyboard shortcuts out of our inputs, and ours out of the site */
+  for (const type of ["keydown", "keyup", "keypress"]) wrap.addEventListener(type, e => e.stopPropagation());
+
+  const PW = () => state.compact ? 330 : 360, RW = () => Math.round(PW() * (state.compact ? 0.85 : 1));
+  /* docked: the panel takes a strip down the right side and the whole page (video included) is scaled down
+     into the space that is left, so the full player and the stats are visible together */
+  const pb = () => document.body || document.documentElement;
+  const undock = () => { const b = pb(); b.style.removeProperty("transform"); b.style.removeProperty("transform-origin"); b.style.removeProperty("width"); document.documentElement.style.removeProperty("overflow"); };
+  const dockPage = () => {
+    const b = pb(), k = Math.max(0.3, (innerWidth - RW()) / innerWidth);
+    b.style.setProperty("transform-origin", "0 0", "important");
+    b.style.setProperty("transform", "scale(" + k + ")", "important");
+    b.style.setProperty("width", "100vw", "important");
+    document.documentElement.style.setProperty("overflow", "hidden", "important");
+  };
+  const place = p => {
+    if (state.dock) { p.style.left = "auto"; p.style.right = "0"; p.style.top = "0"; return; }
+    p.style.right = "auto";
+    const w = Math.min(RW(), innerWidth - 16); p.style.left = Math.max(8, Math.min(state.pos ? state.pos.x : innerWidth - w - 16, innerWidth - w - 8)) + "px"; p.style.top = Math.max(8, Math.min(state.pos ? state.pos.y : 80, innerHeight - 60)) + "px"; };
+  const drag = (bar, p) => {
+    bar.onpointerdown = e => {
+      if (e.target.closest("button") || state.dock) return;
+      const r = p.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
+      bar.setPointerCapture(e.pointerId);
+      bar.onpointermove = m => { state.pos = { x: m.clientX - dx, y: m.clientY - dy }; place(p); };
+      bar.onpointerup = () => { bar.onpointermove = bar.onpointerup = null; save(); };
+    };
+  };
+
+  /* ---- recording: a goal or chance asks shooter, quality, creator (and assist for a goal);
+         a ball win asks which turnover it was, and who lost the ball ---- */
+  const resumeVideo = f => { if (f && f.resume) { const v = video(); if (v) v.play().catch(() => {}); } };
+  function finish() {
+    if (flow) { clearTimeout(flow.timer); resumeVideo(flow); }
+    flow = null; armed = null; message = ""; save(); draw();
+  }
+  function cancelFlow() { if (flow) { clearTimeout(flow.timer); resumeVideo(flow); } flow = null; draw(); }
+  function commit(fields) {
+    const v = video(), f = flow;
+    state.events.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), q: state.q,
+      t: f && f.t !== undefined ? f.t : (v ? Math.round(v.currentTime * 1000) / 1000 : null), wall: f && f.wall ? f.wall : new Date().toISOString(), player: "", ...fields });
+    finish();
+  }
+  function startFlow(team, key) {
+    if (flow) return;
+    const own = state.teams[team].roster.length > 0, opp = state.teams[1 - team].roster.length > 0, base = { team, at: 0, data: {}, buf: "" };
+    let all;
+    if (key === "goal" || key === "chance") { all = [...(own ? ["shooter"] : []), "quality", ...(own ? ["creator"] : []), ...(own && key === "goal" ? ["assist"] : [])]; base.goal = key === "goal"; }
+    else if (key === "win" || key === "dcwin") { all = [...(own ? ["player"] : []), "zone", ...(opp ? ["lostBy"] : [])]; base.stat = key; }
+    else if (own) { all = ["player"]; base.stat = key; }
+    else return commit({ team, stat: key });
+    const v = video();
+    base.t = v ? Math.round(v.currentTime * 1000) / 1000 : null; base.wall = new Date().toISOString();
+    if (state.pauseVideo && v && !v.paused) { v.pause(); base.resume = true; }
+    flow = { ...base, all, steps: all }; draw();
+  }
+  function choose(step, value) {
+    clearTimeout(flow.timer); flow.data[step] = value; flow.buf = "";
+    if (step === "zone") flow.steps = flow.all.filter(x => x !== "lostBy" || value);
+    if (flow.at + 1 < flow.steps.length) { flow.at++; return draw(); }
+    const d = flow.data;
+    if (flow.stat) return commit({ team: flow.team, stat: flow.stat, player: d.player || "", ...(flow.stat === "win" || flow.stat === "dcwin" ? { zone: d.zone || "", lostBy: d.lostBy || "" } : {}) });
+    commit({ team: flow.team, stat: "shot", goal: flow.goal, player: d.shooter || "", quality: d.quality || null, creator: d.creator || "", assist: flow.goal ? (d.assist || "") : "" });
+  }
+  /* what can be chosen at the current step */
+  function stepInfo() {
+    const t = flow.team, step = flow.steps[flow.at], d = flow.data, own = state.teams[t].roster, opp = state.teams[1 - t].roster;
+    const person = (list, skip, none, first) => {
+      const options = list.filter(p => !skip.includes(p.label)).map(p => ({ label: p.label, value: p.label, n: p.n }));
+      if (first) options.unshift(first);
+      options.push({ label: none, value: "", hot: "n" });
+      return options;
+    };
+    switch (step) {
+      case "quality": return { step, title: "chance quality (5 = best chance, 1 = hardest)", options: QUALITY.map(n => ({ label: String(n), value: n, hot: String(n) })), hint: "Press 1 to 5." };
+      case "zone": return { step, title: teamName(1 - t) + " turnover: where?", options: [{ label: "Front 50", value: "front", hot: "f" }, { label: "Back 50", value: "back", hot: "b" }, { label: "Skip (no turnover)", value: "", hot: "n" }], hint: "F front 50, B back 50, N skip. This is the " + teamName(1 - t) + " half they lost it in." };
+      case "lostBy": return { step, title: "who lost the ball? (" + teamName(1 - t) + ")", options: person(opp, [], "No player"), people: true };
+      case "creator": return { step, title: "who created it?", options: person(own, [d.shooter], "Self-created / none"), people: true };
+      case "assist": return { step, title: "who assisted?", options: person(own, [d.shooter, d.creator], "No assist", d.creator ? { label: "Same as creator: " + d.creator, value: d.creator, def: true } : null), people: true };
+      case "shooter": return { step, title: flow.goal ? "who scored?" : "who took it?", options: person(own, [], "No player"), people: true };
+      default: return { step, title: flow.stat === "win" || flow.stat === "dcwin" ? "who won the ball?" : "which player?", options: person(own, [], "No player"), people: true };
+    }
+  }
+  /* keyboard: first-step hotkeys, then numbers and letters while a stat is open */
+  function onKey(e) {
+    if (state.hidden || state.setup || !state.keys || e.ctrlKey || e.metaKey || e.altKey) return;
+    const src = e.composedPath()[0];
+    if (src && (/^(INPUT|TEXTAREA|SELECT)$/.test(src.tagName) || src.isContentEditable)) return;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const take = fn => { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) fn(); };
+    if (!flow) {
+      for (const t of [0, 1]) for (const stat in HOT[t]) if (HOT[t][stat] === k) return take(() => startFlow(t, stat));
+      if (k === "z" && state.events.length) return take(() => { state.events.pop(); save(); draw(); });
+      return;
+    }
+    const info = stepInfo();
+    if (k === "Escape") return take(cancelFlow);
+    if (k === "Backspace") return take(() => { if (flow.buf) { flow.buf = flow.buf.slice(0, -1); draw(); } else if (flow.at > 0) { clearTimeout(flow.timer); flow.at--; draw(); } else cancelFlow(); });
+    const hot = info.options.find(o => o.hot === k);
+    if (hot) return take(() => choose(info.step, hot.value));
+    if (!info.people) return;
+    const byNumber = n => info.options.find(o => o.n === n);
+    if (k === "Enter") return take(() => { const o = flow.buf ? byNumber(flow.buf) : info.options.find(x => x.def); if (o) choose(info.step, o.value); });
+    if (/^\d$/.test(k)) return take(() => {
+      clearTimeout(flow.timer);
+      const buf = flow.buf + k, matches = info.options.filter(o => o.n && o.n.startsWith(buf));
+      if (!matches.length) { flow.buf = ""; return draw(); }
+      if (matches.length === 1 && matches[0].n === buf) return choose(info.step, matches[0].value);
+      flow.buf = buf; draw();
+      /* a shirt number that is also the start of another one (1 and 12) is taken after a short wait */
+      flow.timer = setTimeout(() => { const o = flow && byNumber(flow.buf); if (o) choose(flow.steps[flow.at], o.value); }, 900);
+    });
+  }
+  document.addEventListener("keydown", onKey, true);
+
+  /* ---- sheet and CSV output, in the layout of the Pro League sheets ---- */
+  const cell = v => { let t = String(v ?? ""); if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; return '"' + t.replace(/"/g, '""') + '"'; };
+  const csv = rows => "﻿" + rows.map(r => r.map(cell).join(",")).join("\r\n");
+  const game = () => teamName(0) + " v " + teamName(1);
+  const fileBase = () => (game().replace(/[^\p{L}\p{N} _-]+/gu, " ").trim() || "hockey");
+  const HEAD = ["Team", "#", "Player", "Position", "Goals", "Assists", "Chances", "Chances Created", "Ball Wins", "Defensive Circle Ball Wins", "Back 50 Turnovers", "Front 50 Turnovers", "Eye Test /10",
+    "Avg Chance Quality", ...QUALITY.map(n => "Chances rated " + n), "Avg Created Quality", ...QUALITY.map(n => "Created rated " + n)];
+  const blank = v => v === 0 ? "" : v;
+  function statCells(team, who) {
+    const mine = qualities(team, who, "shooter"), made = qualities(team, who, "creator");
+    return [blank(count(team, "goal", who)), blank(count(team, "assist", who)), blank(count(team, "chance", who)), blank(count(team, "created", who)),
+      blank(count(team, "win", who)), blank(count(team, "dcwin", who)), blank(count(team, "to50", who)), blank(count(team, "tof50", who)), "",
+      avg(mine), ...QUALITY.map(n => blank(mine.filter(x => x === n).length)), avg(made), ...QUALITY.map(n => blank(made.filter(x => x === n).length))];
+  }
+  function sheetRows() {
+    const rows = [HEAD];
+    [0, 1].forEach(t => {
+      const known = new Set(state.teams[t].roster.map(p => p.label)), people = state.teams[t].roster.map(p => ({ ...p }));
+      for (const e of state.events) for (const who of (e.team === t ? [e.player, e.creator, e.assist] : [e.lostBy])) if (who && !known.has(who)) { known.add(who); people.push({ n: "", name: who, pos: "", label: who }); }
+      people.sort((a, b) => (+a.n || 999) - (+b.n || 999));
+      if (statCells(t, "").some(v => v !== "")) people.push({ n: "", name: "(no player chosen)", pos: "", label: "" });
+      for (const p of people) rows.push([teamName(t), p.n, p.name, p.pos, ...statCells(t, p.label)]);
+      rows.push(["", "", "", "", ...statCells(t)]);
+      if (!t) rows.push(HEAD.map(() => ""));
+    });
+    return rows;
+  }
+  function download(text, name) {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+    const a = el("a", "", { href: url, download: name });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+    message = "Downloaded " + name; draw();
+  }
+  const exportSheet = () => download(csv(sheetRows()), fileBase() + " - sheet.csv");
+  const describe = e => e.stat === "shot" ? (e.goal ? "Goal" : "Chance") : STAT_NAME[e.stat];
+  const exportEvents = () => download(csv([
+    ["Game", "Team", "Player", "Stat", "Quarter", "Chance quality", "Creator", "Assist", "Turnover zone", "Lost by", "Video time", "Video seconds", "Clock time"],
+    ...state.events.map(e => [game(), teamName(e.team), e.player, describe(e), e.q, e.quality || "", e.creator || "", e.assist || "", e.zone ? (e.zone === "front" ? "Front 50" : "Back 50") : "", e.lostBy || "", e.t === null ? "" : mmss(e.t), e.t === null ? "" : e.t.toFixed(3), new Date(e.wall).toLocaleTimeString("en-NZ")]),
+  ]), fileBase() + " - events.csv");
+  async function copySheet() {
+    const text = sheetRows().map(r => r.join("\t")).join("\n");
+    try { await navigator.clipboard.writeText(text); fallbackText = ""; message = "Copied. Click cell A1 in your sheet and paste."; }
+    catch (e) { fallbackText = text; message = "Couldn't use the clipboard here. Select the text below and copy it."; }
+    draw();
+  }
+
+  /* ---- screens ---- */
+  function drawSetup(body) {
+    const inputs = [];
+    for (const i of [0, 1]) {
+      const name = el("input", "", { value: state.teams[i].name, placeholder: i ? "Team B" : "Team A", maxLength: 40, "aria-label": "Team " + (i ? "B" : "A") + " name" });
+      const roster = el("textarea", "", { value: rosterText(state.teams[i].roster), placeholder: "Players, one per line: 7 Sam\nOr paste the rows from your sheet (Team, #, Player, Position).", "aria-label": "Team " + (i ? "B" : "A") + " players" });
+      body.append(el("label", i ? "Team B" : "Team A"), name, roster);
+      inputs.push([name, roster]);
+    }
+    body.append(el("p", "Players are needed to record who shot, created or assisted. Without them the stats count for the team only.", { className: "note" }));
+    const tools = el("div", "", { className: "tools" });
+    tools.append(btn(state.events.length ? "Save teams" : "Start tallying", () => {
+      const old = state.teams;
+      state.teams = inputs.map(([n, r]) => ({ name: n.value.trim().slice(0, 40), roster: parseRoster(r.value) }));
+      void old; state.setup = false; save(); draw();
+    }, "go"));
+    if (!state.setup || state.events.length) tools.append(btn("Cancel", () => { state.setup = false; draw(); }));
+    body.append(tools);
+  }
+
+  function drawPick(body) {
+    const t = flow.team, info = stepInfo();
+    const what = flow.stat ? STAT_NAME[flow.stat] : flow.goal ? "Goal" : "Chance";
+    const box = el("div", "", { className: "pick" });
+    box.append(el("span", teamName(t) + " · " + what + ": " + info.title));
+    const list = el("div", "", { className: info.step === "quality" ? "quality" : "" });
+    for (const o of info.options) list.append(btn(o.label, () => choose(info.step, o.value), o.def ? "go" : ""));
+    box.append(list);
+    const nav = el("div");
+    if (flow.at > 0) nav.append(btn("Back", () => { clearTimeout(flow.timer); flow.at--; draw(); }, "small"));
+    nav.append(btn("Cancel", cancelFlow, "small"));
+    box.append(nav);
+    if (state.keys) {
+      if (flow.buf) box.append(el("p", "Typing " + flow.buf + " (Enter to confirm)", { className: "hint typed" }));
+      box.append(el("p", info.hint || "Type a shirt number. N = none, Backspace = back, Esc = cancel." + (info.step === "assist" && flow.data.creator ? " Enter = same as creator." : ""), { className: "hint" }));
+    }
+    body.append(box);
+  }
+
+  function logText(e) {
+    const when = e.t === null ? new Date(e.wall).toLocaleTimeString("en-NZ") : mmss(e.t);
+    let text = "Q" + e.q + " " + when + " · " + teamName(e.team) + (e.player ? " " + e.player : "") + " · " + describe(e);
+    if (e.stat === "shot") text += (e.quality ? " (" + e.quality + ")" : "") + (e.creator ? " ← " + e.creator : "") + (e.goal && e.assist ? " · assist " + e.assist : "");
+    else if (e.zone) text += " · turnover " + (e.zone === "front" ? "front" : "back") + " 50" + (e.lostBy ? " by " + e.lostBy : "");
+    return text;
+  }
+
+  function drawTally(body) {
+    const goals = [0, 1].map(t => count(t, "goal"));
+    const score = el("div", "", { className: "score" });
+    score.append(el("span", teamName(0)), el("big", goals[0] + " – " + goals[1]), el("span", teamName(1)));
+    body.append(score);
+
+    const q = el("div", "", { className: "q" });
+    q.append(el("span", "Quarter"));
+    for (let n = 1; n <= 4; n++) { const b = btn("Q" + n, () => { state.q = n; save(); draw(); }, "small"); b.setAttribute("aria-pressed", state.q === n); q.append(b); }
+    body.append(q);
+
+    if (flow) drawPick(body);
+
+    const rows = el("div", "", { className: "rows" });
+    for (const [key, label, how] of ROWS) {
+      const mk = team => {
+        const n = count(team, key), cls = team ? "b" : "a";
+        if (how === "derived") { const v = el("div", n, { className: "val " + cls }); v.setAttribute("aria-label", teamName(team) + ": " + label); return v; }
+        const b = btn(n, () => startFlow(team, key), cls); b.setAttribute("aria-label", teamName(team) + ": " + label);
+        const hk = HOT[team][key]; if (state.keys && hk) { b.append(el("span", hk.toUpperCase(), { className: "key" })); b.setAttribute("aria-keyshortcuts", hk.toUpperCase()); }
+        return b;
+      };
+      rows.append(mk(0), el("span", label + (how === "derived" ? " (automatic)" : key === "to50" || key === "tof50" ? " (+ from ball wins)" : ""), { className: "lab" }), mk(1));
+    }
+    body.append(rows);
+
+    const tools = el("div", "", { className: "tools" });
+    const undo = btn("Undo", () => { state.events.pop(); save(); draw(); }, "small"); undo.disabled = !state.events.length;
+    const copy = btn("Copy for sheet", copySheet, "small go"), csvS = btn("Sheet CSV", exportSheet, "small"), csvE = btn("Events CSV", exportEvents, "small");
+    copy.disabled = csvS.disabled = csvE.disabled = !state.events.length;
+    const teams = btn("Teams", () => { state.setup = true; draw(); }, "small");
+    const fresh = btn(armed === "new" ? "Sure? Clears all stats" : "New game", () => {
+      if (armed !== "new") { armed = "new"; draw(); setTimeout(() => { if (armed === "new") { armed = null; draw(); } }, 4000); return; }
+      state.events = []; state.q = 1; armed = null; flow = null; message = ""; fallbackText = ""; save(); draw();
+    }, armed === "new" ? "small warn" : "small");
+    const keys = btn("Hotkeys " + (state.keys ? "on" : "off"), () => { state.keys = !state.keys; save(); draw(); }, "small");
+    const pause = btn("Auto-pause " + (state.pauseVideo ? "on" : "off"), () => { state.pauseVideo = !state.pauseVideo; save(); draw(); }, "small");
+    tools.append(undo, copy, csvS, csvE, teams, keys, fresh);
+    body.append(tools);
+    const help = el("details");
+    help.append(el("summary", "Hotkeys"));
+    for (const t of [0, 1]) help.append(el("p", teamName(t) + ": " + Object.keys(HOT[t]).map(k => HOT[t][k].toUpperCase() + " " + KEYNAME[k]).join(" · "), { className: "note" }));
+    help.append(el("p", "Then type a shirt number (it picks when unique, or press Enter), 1 to 5 for quality, F or B for the turnover zone, N for none, Backspace to go back, Esc to cancel. Z undoes the last stat. Space starts and stops the match clock, left and right arrows move it 5 seconds.", { className: "note" }));
+    body.append(help);
+
+    if (message) body.append(el("p", message, { className: "note" }));
+    if (fallbackText) { const ta = el("textarea", "", { value: fallbackText, readOnly: true, "aria-label": "Text to copy" }); body.append(ta); setTimeout(() => { ta.focus(); ta.select(); }, 0); }
+    const log = el("ul", "", { className: "log" });
+    state.events.slice(-6).reverse().forEach(e => {
+      const li = el("li");
+      li.append(el("span", logText(e)), btn("✕", () => { state.events = state.events.filter(x => x.id !== e.id); save(); draw(); }, "small"));
+      li.lastChild.setAttribute("aria-label", "Delete this stat");
+      log.append(li);
+    });
+    body.append(log);
+    const foot = el("p", "", { className: "note", id: "videostatus" });
+    body.append(foot); updateVideoStatus(foot);
+  }
+  function updateVideoStatus(foot) {
+    const f = foot || root.getElementById("videostatus"); if (!f) return;
+    const v = video();
+    f.textContent = v ? "Match clock " + mmss(v.currentTime) + ". Stats are timestamped with it." : "";
+  }
+
+  function draw() {
+    wrap.replaceChildren();
+    state.hidden = false; state.dock = false;
+    if (state.hidden) {
+      const tab = btn("Stats", () => { state.hidden = false; save(); draw(); }, "tab");
+      tab.className = "tab"; tab.style.right = "12px"; tab.style.bottom = "12px"; wrap.append(tab); return;
+    }
+    const p = el("div", "", { className: "panel" + (state.compact ? " compact" : "") + (state.dock ? " docked" : "") });
+    p.style.width = PW() + "px";
+    if (state.dock) dockPage();
+    const bar = el("div", "", { className: "bar" });
+    bar.append(el("b", "Stats · " + (state.setup ? "set up teams" : game())), );
+    const body = el("div", "", { className: "body" });
+    p.append(bar, body); wrap.append(p);
+    place(p); drag(bar, p);
+    if (state.setup) drawSetup(body); else drawTally(body);
+  }
+
+  addEventListener("resize", () => { const p = wrap.querySelector(".panel"); if (p) place(p); if (state.dock && !state.hidden) dockPage(); });
+  setInterval(() => updateVideoStatus(), 1000);
+  load(() => { state.setup = state.setup && !state.events.length && !state.teams[0].name && !state.teams[1].name; draw(); });
+
+  /* ---- match clock bar ---- */
+  const bar = document.getElementById("clockbar");
+  const disp = document.getElementById("clockdisp"), toggle = document.getElementById("clocktoggle"), setbox = document.getElementById("clockset");
+  const parseTime = t => { const m = String(t).trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$|^(\d+)$/); if (!m) return null; return m[4] !== undefined ? +m[4] * 60 : (+(m[1] || 0)) * 3600 + +m[2] * 60 + +m[3]; };
+  const paintClock = () => { disp.textContent = mmss(clock.currentTime); toggle.textContent = clock.paused ? "Start clock" : "Pause clock"; toggle.className = clock.paused ? "go" : ""; };
+  toggle.onclick = () => { clock.paused ? clock.play() : clock.pause(); paintClock(); };
+  for (const b of bar.querySelectorAll("[data-nudge]")) b.onclick = () => { clock.nudge(+b.dataset.nudge); paintClock(); };
+  document.getElementById("clockgo").onclick = () => { const t = parseTime(setbox.value); if (t === null) { setbox.setCustomValidity("Type a time like 12:30"); setbox.reportValidity(); return; } setbox.setCustomValidity(""); clock.set(t); setbox.value = ""; paintClock(); };
+  setbox.onkeydown = e => { if (e.key === "Enter") document.getElementById("clockgo").click(); };
+  document.addEventListener("keydown", e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.composedPath()[0]; if (t && (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName) || t.isContentEditable)) return;
+    if (e.key === " ") { e.preventDefault(); toggle.click(); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); clock.nudge(-5); paintClock(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); clock.nudge(5); paintClock(); }
+  });
+  setInterval(paintClock, 250); paintClock();
+})();
+
+</script></body></html>
